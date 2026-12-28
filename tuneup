@@ -1,0 +1,401 @@
+#!/usr/bin/env python3
+"""Test an Android TV and the way this computer casts to it, then fix what the tests show.
+
+  ./tuneup                 test everything, show the plan, ask, fix, test again
+  ./tuneup check           test only, change nothing
+  ./tuneup tv | cast       only one half
+  ./tuneup keep on         keep the TV tuned (looks at it every five minutes)
+  ./tuneup keep off
+  ./tuneup undo            put everything back
+"""
+import argparse
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from tvcast import cast, keep, settings, state as store, tv as tvs  # noqa: E402
+from tvcast.browser import Browser, BrowserError, installed  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent
+SLOW = ('verify', 'quicken', 'extract', 'run-from-apk', 'speed', 'assume-verified', 'space-profile')
+FINE = 'speed-profile'
+MONTH = 30 * 86400
+
+
+def title(text):
+    print(f'\n== {text}')
+
+
+def line(mark, text):
+    print(f'  {mark} {text}', flush=True)
+
+
+def ask(question, options):
+    """Never answers for the user: without a terminal the answer is no."""
+    if options.yes:
+        return True
+    if not sys.stdin.isatty():
+        return False
+    return input(f'\n{question} [y/N] ').strip().lower() in ('y', 'yes')
+
+
+def choose(names, what, option):
+    if len(names) == 1:
+        return names[0]
+    raise SystemExit(f'Several {what} found: {", ".join(names)}. Choose one with {option}.')
+
+
+# --- the TV ---
+
+def find_tv(options):
+    if options.tv:
+        return tvs.Tv(options.tv).connect()
+    listed = re.findall(r'^(\S+)\s+device$', tvs.Tv('').adb('devices').stdout, re.M)
+    known = [a for a in store.State().section('tv') if a not in listed]
+    if not listed and len(known) == 1:
+        return tvs.Tv(known[0]).connect()
+    if not listed:
+        raise tvs.TvError('no TV is connected to adb yet. Give its address: ./tuneup --tv 192.0.2.10 '
+                          '(README, "Prepare the TV")')
+    return tvs.Tv(choose(listed, 'adb devices', '--tv')).connect()
+
+
+def test_tv(tv, tested=None):
+    """Look, change nothing. Returns the facts and the list of things to do.
+
+    `tested` holds the apps of earlier runs: one that was slower in the new form is not tried again for a month.
+    """
+    facts, plan = tv.facts(), []
+    title(f'TV: {facts["model"]}, Android {facts["android"]}, {facts["ram"]} MB memory')
+    level = {0: 'normal', 1: 'moderate', 2: 'low', 3: 'critical'}.get(facts['level'], 'unknown')
+    line('·', f'{facts["free"]} MB free, Android calls that "{level}"')
+
+    trap = tvs.limit_trap(tv.sh('dumpsys activity settings'))
+    if trap:
+        line('✗', 'The limit on cached processes is so low that memory can never count as normal.')
+        if facts['sdk'] >= 29:
+            plan.append(('limit', f'raise the limit on cached processes to {tvs.LIMIT}'))
+        else:
+            line('·', 'This Android version keeps it in the developer options: set "Background process limit" to standard.')
+    else:
+        line('✓' if trap is False else '·', 'The limit on cached processes is fine.' if trap is False
+             else 'This Android version does not show its limit on cached processes.')
+
+    compiled, apps = tv.compiled(), tv.apps()
+    settled = {p for p, app in (tested or {}).items()
+               if app.get('kept') is False and app['before'] == compiled.get(p) and time.time() - app['when'] < MONTH}
+    todo = {p: a for p, a in apps.items() if compiled.get(p, FINE) in SLOW and p not in settled}
+    for package in sorted(apps):
+        line('✗' if package in todo else '✓', f'{package}: {compiled.get(package, "unknown")}'
+             + (' (tested before, this form is the faster one)' if package in settled else ''))
+    if todo:
+        plan.append(('apps', f'compile {len(todo)} app(s) for the way you use them, each one measured before and after '
+                             '(1 to 3 minutes per app; the TV opens them by itself)'))
+    webview = tv.webview()
+    if webview and not compiled.get(webview, 'speed').startswith('speed'):
+        line('✗', f'{webview}, the web page engine inside other apps: {compiled[webview]}')
+        plan.append(('webview', f'compile {webview}'))
+
+    if facts['disk'] and facts['disk'] > 85:
+        line('!', f'The storage is {facts["disk"]}% full. Remove apps you do not use.')
+    if facts['signal'] and facts['signal'] < -70:
+        line('!', f'The Wi-Fi signal at the TV is weak ({facts["signal"]} dBm). A cable or a nearer access point helps more '
+                  'than any setting here.')
+    return {'facts': facts, 'plan': plan, 'todo': todo, 'compiled': compiled, 'webview': webview}
+
+
+def tune_tv(tv, found, state):
+    saved = state.section('tv', tv.address)
+    title('Changing the TV')
+    for what, _ in found['plan']:
+        if what == 'limit':
+            state.remember(('tv', tv.address), 'limit', tv.limit())
+            tv.set_limit(tvs.LIMIT)
+            still = tvs.limit_trap(tv.sh('dumpsys activity settings'))
+            line('✗' if still else '✓', 'The limit did not change. Look at "Background process limit" in the developer '
+                 'options.' if still else 'The limit is raised.')
+        elif what == 'webview':
+            state.remember(('tv', tv.address), 'webview', found['compiled'][found['webview']])
+            line('✓' if tv.compile(found['webview'], 'speed') else '✗', found['webview'])
+        elif what == 'apps':
+            for package, activity in sorted(found['todo'].items()):
+                busy = tv.busy()
+                if busy:
+                    line('!', f'Stopped here: {busy}. Run the same command again later, it goes on with the rest.')
+                    return
+                old = found['compiled'][package]
+                state.remember(('tv', tv.address, 'apps', package), 'before', old)
+                result = tv.tune_app(package, activity, old)
+                saved['apps'][package].update(when=time.time(),
+                                              kept={'kept': True, 'put back': False}.get(result['result']))
+                state.save()
+                times = f'{result["before"]} → {result["after"]} ms' if result.get('after') else ''
+                line({'kept': '✓', 'put back': '↩'}.get(result['result'], '·'),
+                     f'{package}: {result["result"]} {times}'.rstrip() + (f' ({result["why"]})' if result.get('why') else ''))
+
+
+def undo_tv(state, options):
+    known = list(state.section('tv').items())
+    if options.tv and len(known) > 1:
+        known = [(a, s) for a, s in known if a == tvs.Tv(options.tv).address]
+    for address, saved in known:
+        title(f'Putting the TV {address} back')
+        tv = tvs.Tv(options.tv or address).connect()    # --tv: the address may have changed since
+        keep.stop_watcher(tv)
+        if 'limit' in saved:
+            tv.set_limit(saved['limit'])
+            line('✓', 'limit on cached processes')
+        for package, mode in saved.get('restricted', {}).items():
+            tv.restrict(package, mode)
+            line('✓', f'{package}: background work as before')
+        for package, app in saved.get('apps', {}).items():
+            if app.get('kept'):
+                line('✓' if tv.compile(package, app['before']) else '✗', f'{package}: {app["before"]}')
+        if saved.get('webview') and tv.webview():
+            tv.compile(tv.webview(), saved['webview'])
+        state.forget(('tv',), address)
+
+
+# --- casting ---
+
+def test_cast(options, tv):
+    """Two real casts of a test film. Returns what to change."""
+    browsers = installed()
+    if options.browser:
+        browsers = {k: v for k, v in browsers.items() if k == options.browser}
+    if not browsers:
+        raise BrowserError('no Brave, Chrome or Chromium found (Flatpak and Snap versions are not supported)')
+    name = options.browser or next(iter(browsers))
+    executable, profiles = browsers[name]
+    profile = options.profile or settings.last_profile(profiles)
+    title(f'Casting with {name}')
+    if not shutil.which('ffmpeg'):
+        raise BrowserError('ffmpeg is needed to make the test film')
+    film = cast.make_film(store.folder())
+    if not film:
+        raise BrowserError('ffmpeg could not make the test film')
+    with Browser(executable, 'about:blank', extra=['--headless=new']) as browser:
+        browser.attach()
+        names = cast.find_tvs(browser)
+    if not names:
+        raise BrowserError('the browser finds no TV to cast to. Same network? Is a firewall blocking mDNS (UDP 5353)?')
+    target = options.cast_name or choose(names, 'Cast receivers', '--cast-name')
+    line('·', f'Two casts of 25 seconds to "{target}". A browser window opens: do not cover or close it.')
+    if tv and target != tv.name():
+        line('·', 'The name in the Cast menu is not the name of the TV on adb, so only the browser is asked for numbers.')
+        tv = None
+    results = {}
+    for handover in (True, False):
+        results[handover] = r = cast.run(executable, film, target, handover, tv=tv)
+        line('·', f'handover {"on " if handover else "off"}: {describe(r)}')
+        time.sleep(4)
+    keep_it, reason = cast.judge(results[True], results[False])
+    now = settings.remoting(profiles, profile)
+    line('✗' if keep_it is False else '·' if keep_it is None else '✓', reason)
+    speed, text = cast.headroom(results[False])
+    battery = on_battery()
+    line({'good': '✓', 'unknown': '·'}.get(speed, '✗'), text + (' (measured on battery)' if battery else ''))
+    if batteries() and not battery and speed == 'good':
+        line('!', 'This laptop is plugged in. Unplug it and run "./tuneup cast" again: on battery it can be much slower.')
+    plan = []
+    if keep_it is False and now is not False:
+        plan.append(('handover', f'switch the handover off in the {name} profile "{profile}"'))
+    elif keep_it is False:
+        line('✓', f'It is already switched off in the {name} profile "{profile}".')
+    if speed in ('slow', 'tight') and not Path('/usr/local/bin/cast-power').exists():
+        plan.append(('power', 'install cast-power: full speed only while you cast (asks for your sudo password)'))
+    return {'plan': plan, 'profiles': profiles, 'profile': profile, 'results': results}
+
+
+def describe(r):
+    if r['lost_after'] is not None:
+        return f'the cast stopped by itself after {r["lost_after"]} seconds'
+    parts = ['the TV played the film itself' if r['encoded'] < .5 else 'the computer sent the picture',
+             f'{r["fps"]} pictures per second' if r['fps'] else None,
+             f'encoder {r["load"]}% busy' if r['load'] and r['encoded'] >= .5 else None, r['tv_size'],
+             f'{r["tv_dropped"]} dropped by the TV' if r['tv_dropped'] is not None else None]
+    return ', '.join(filter(None, parts))
+
+
+def batteries():
+    """The batteries of the laptop itself, not the one of a wireless mouse."""
+    return [p for p in Path('/sys/class/power_supply').glob('*') if p.name.startswith(('BAT', 'CMB'))]
+
+
+def on_battery():
+    return any((p / 'status').read_text().strip() == 'Discharging' for p in batteries())
+
+
+def tune_cast(found, state):
+    title('Changing this computer')
+    for what, _ in found['plan']:
+        if what == 'handover':
+            profiles, profile = found['profiles'], found['profile']
+            while settings.is_open(profiles) and sys.stdin.isatty():
+                input('  Close the browser completely, then press Enter ')
+            old = settings.remoting(profiles, profile)
+            settings.set_remoting(profiles, profile, False)
+            state.remember(('browser', str(profiles)), profile, old)
+            line('✓', f'handover switched off in the profile "{profile}"')
+        elif what == 'power':
+            done = subprocess.run(['sudo', 'bash', str(ROOT / 'power/install.sh')]).returncode == 0
+            line('✓' if done else '✗', 'cast-power ' + ('installed' if done else 'was not installed'))
+
+
+def undo_cast(state, _):
+    for profiles, saved in list(state.section('browser').items()):
+        for profile, old in list(saved.items()):
+            settings.set_remoting(Path(profiles), profile, old)
+            state.forget(('browser', profiles), profile)
+            line('✓', f'browser profile "{profile}" as before')
+    if Path('/usr/local/bin/cast-power').exists():
+        line('·', f'cast-power is still installed. Remove it with: sudo bash "{ROOT}/power/install.sh" remove')
+
+
+# --- commands ---
+
+def tune(options):
+    state, tv, failures = store.State(), None, 0
+    halves = {'tv', 'cast'} if options.command in ('all', 'check') else {options.command}
+    try:
+        tv = find_tv(options)
+    except tvs.TvError as error:
+        if 'tv' in halves:
+            failures += 1
+            title('TV')
+            line('✗', str(error))
+    tests = {}
+    if tv and 'tv' in halves:
+        busy = tv.busy()
+        tests['tv'] = test_tv(tv, state.data.get('tv', {}).get(tv.address, {}).get('apps'))
+        if busy and tests['tv']['plan']:
+            line('!', f'The TV is in use ({busy}). Go to its home screen before anything is changed.')
+            tests['tv']['plan'] = []
+            failures += 1
+    if 'cast' in halves:
+        if tv and tv.busy():
+            title('Casting')
+            line('!', f'Not tested: the TV is in use ({tv.busy()}).')
+            failures += 1
+        else:
+            try:
+                tests['cast'] = test_cast(options, tv)
+            except BrowserError as error:
+                failures += 1
+                line('✗', str(error))
+    plan = [text for test in tests.values() for _, text in test['plan']]
+    title('Plan')
+    for text in plan:
+        line('→', text)
+    if not plan:
+        line('·' if failures else '✓', 'Some tests could not run, see above.' if failures else 'Nothing to change.')
+    if not plan or options.command == 'check' or options.dry_run:
+        return 1 if failures else 0
+    if not ask('Do this now? Everything can be undone with "./tuneup undo".', options):
+        print('Nothing was changed.')
+        return 0
+    if tests.get('tv', {}).get('plan'):
+        tune_tv(tv, tests['tv'], state)
+    if tests.get('cast', {}).get('plan'):
+        try:
+            tune_cast(tests['cast'], state)
+        except settings.BrowserOpen as error:
+            line('✗', f'{error}. Close it and run "./tuneup cast" again.')
+            failures += 1
+    if tests.get('tv', {}).get('plan'):
+        title('After')
+        facts = tv.facts()
+        line('·', f'{facts["free"]} MB free, memory level {facts["level"]} (0 is normal)')
+        line('·', 'A TV forgets part of this when it restarts. "./tuneup keep on" puts it back by itself.')
+    return 1 if failures else 0
+
+
+def keep_command(options):
+    state = store.State()
+    if options.action == 'run':
+        keep.run(state)
+    elif options.action == 'off':
+        keep.switch_off()
+        for address in state.section('tv'):
+            try:
+                keep.stop_watcher(tvs.Tv(address).connect())
+            except tvs.TvGone:
+                line('!', f'{address} is off; its watcher stops when the TV restarts.')
+        line('✓', 'The TV is no longer looked after. Its settings stay; "./tuneup undo" puts them back.')
+    else:
+        tv = find_tv(options)
+        lists = {k: getattr(options, k) for k in ('close_now', 'close_later', 'restrict')}
+        installed_apps = tv.sh('pm list packages')
+        for package in (p for names in lists.values() for p in names):
+            if not keep.PACKAGE.fullmatch(package) or f'package:{package}\n' not in installed_apps + '\n':
+                raise SystemExit(f'{package} is not an app on this TV. "./tuneup check" lists them.')
+        saved = state.section('tv', tv.address)
+        for package in lists['restrict']:
+            state.remember(('tv', tv.address, 'restricted'), package, tv.restriction(package))
+        saved['keep'] = {**{k: v for k, v in lists.items() if v}, 'restart_days': options.restart_days}
+        state.save()
+        keep.switch_on()
+        line('✓', 'The TV is looked at every five minutes. What was done is written to '
+                  f'{store.folder() / "keep.log"}')
+    return 0
+
+
+def undo(options):
+    state = store.State()
+    if not state.section('tv') and not state.section('browser'):
+        print('Nothing was changed by this tool, so there is nothing to undo.')
+        return 0
+    if not ask('Put the TV and the browser back as they were?', options):
+        return 0
+    failures = 0
+    keep.switch_off()
+    for step in (undo_tv, undo_cast):
+        try:
+            step(state, options)
+        except (tvs.TvError, settings.BrowserOpen) as error:
+            line('✗', f'{error}. The rest was done; run "./tuneup undo" again later for this part.')
+            failures += 1
+    return 1 if failures else 0
+
+
+def main(arguments=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument('--tv', help='address of the TV for adb, for example 192.0.2.10')
+    common.add_argument('--cast-name', help='name of the TV in the Cast menu, if there are several')
+    common.add_argument('--browser', choices=['brave', 'chrome', 'chromium'])
+    common.add_argument('--profile', help='browser profile folder (default: the one used last)')
+    common.add_argument('--yes', action='store_true', help='do not ask')
+    common.add_argument('--dry-run', action='store_true', help='test and show the plan, change nothing')
+    commands = parser.add_subparsers(dest='command')
+    for name, text in (('all', 'both halves (default)'), ('check', 'test only'), ('tv', 'only the TV'),
+                       ('cast', 'only casting'), ('undo', 'put everything back')):
+        commands.add_parser(name, parents=[common], help=text)
+    keeper = commands.add_parser('keep', parents=[common], help='keep the TV tuned')
+    keeper.add_argument('action', choices=['on', 'off', 'run'])
+    for option, text in (('--close-now', 'close this app a few seconds after leaving it'),
+                         ('--close-later', 'close this app after 10 minutes in the background'),
+                         ('--restrict', 'do not let this app work in the background')):
+        keeper.add_argument(option, metavar='APP', action='append', default=[], help=text + ' (can be repeated)')
+    keeper.add_argument('--restart-days', type=int, metavar='N', default=0,
+                        help='restart the TV when it was on for N days and nobody used it for 30 minutes')
+    arguments = sys.argv[1:] if arguments is None else arguments
+    if not arguments or (arguments[0].startswith('-') and arguments[0] not in ('-h', '--help')):
+        arguments = ['all', *arguments]
+    options = parser.parse_args(arguments)
+    try:
+        return {'keep': keep_command, 'undo': undo}.get(options.command, tune)(options)
+    except tvs.TvError as error:
+        print(f'✗ {error}')
+        return 1
+    except KeyboardInterrupt:
+        print('\nStopped.')
+        return 130
+
+
+if __name__ == '__main__':
+    sys.exit(main())

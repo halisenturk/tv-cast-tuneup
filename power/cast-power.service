@@ -1,0 +1,14 @@
+[Unit]
+Description=Full speed while a browser casts to a TV
+After=auto-cpufreq.service power-profiles-daemon.service tuned.service tlp.service
+
+[Service]
+ExecStart=/usr/local/bin/cast-power watch
+ExecStopPost=-/usr/local/bin/cast-power restore
+RuntimeDirectory=cast-power
+RuntimeDirectoryPreserve=restart
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
